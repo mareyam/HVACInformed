@@ -111,7 +111,7 @@
 
 <div class="controls">
   <select id="industry">
-    <option value="">Select a Product Area...</option>
+    <option value="">All product areas</option>
     {% for slug, label in industries %}
     <option value="{{ slug }}">{{ label }}</option>
     {% endfor %}
@@ -220,10 +220,6 @@ function poll() {
 
 startBtn.addEventListener('click', () => {
   const industry = industrySelect.value;
-  if (!industry) {
-    alert('Please select a product area first.');
-    return;
-  }
   const type = typeSelect.value;
   startBtn.disabled = true;
   fetch('/api/scrape', {

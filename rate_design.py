@@ -38,7 +38,7 @@ OPENAI_MODEL = "gpt-4o-mini"
 VIEWPORT = {"width": 1024, "height": 700}  # kept modest to control vision token cost
 PAGE_LOAD_TIMEOUT_MS = 20000
 MAX_RETRIES = 2
-LIMIT = 100
+LIMIT = 5
 
 PROMPT = (
     "You're looking at a screenshot of a home-services (HVAC/AC) company's "

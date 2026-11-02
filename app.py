@@ -13,8 +13,8 @@ Flow:
      opening hours per Google.
   5. Each company's website is then rated for design quality (closed
      businesses are skipped).
-  6. Results are saved to companies.csv and appended to a Google Sheet
-     tab named after the Product Area (created if it doesn't exist yet).
+  6. Results are appended to a Google Sheet tab named after the Product
+     Area (created if it doesn't exist yet).
   7. Each company is then pushed into GoHighLevel as a contact tagged
      "new-lead".
 
@@ -25,7 +25,6 @@ Run:
 Then open http://127.0.0.1:5050
 """
 
-import csv
 import json
 import os
 import random
@@ -44,6 +43,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from gspread.utils import rowcol_to_a1
 from sheets import get_worksheet
 
 load_dotenv()
@@ -117,6 +117,7 @@ TYPES = [
     ("services", "Services"),
 ]
 TYPE_LABELS = dict(TYPES)
+TYPE_SLUG_BY_LABEL = {label.lower(): slug for slug, label in TYPES}
 
 COUNTRY = "united-states-of-america"  # always United States - do not change
 BASE_URL = "https://www.hvacinformed.com/companies.html"
@@ -131,15 +132,24 @@ EMAIL_RE = re.compile(
 )
 NON_EMAIL_EXT_RE = re.compile(r"\.(png|jpg|jpeg|gif|svg|webp|css|js|ico)$", re.IGNORECASE)
 
-LISTING_LIMIT = 100  # stop listing once this many companies are found
+SITE_LOAD_TIMEOUT = (10, 20)  # (connect, read) seconds — 30s max per site
+BATCH_SIZE = 10  # companies fully processed (scrape, Serper, rate, save) before the next batch
+LISTING_LIMIT = 10  # None = no limit; set a number to stop listing after that many companies
 
 GHL_BATCH_SIZE = 10  # upsert at most this many contacts per GHL_BATCH_WINDOW_SECONDS
 GHL_BATCH_WINDOW_SECONDS = 60
 
-CSV_FILE = "companies.csv"
 CSV_BASE_FIELDS = ["name", "url", "phone", "address", "website", "email"]
 SERPER_FIELDS = ["website_serper", "phone_serper", "opening_hours", "permanently_closed"]
 RATING_FIELDS = ["website_rating", "rating_notes"]
+AUDIT_FIELDS = [
+    "has_videos", "has_reviews", "has_contact_info", "has_cta",
+    "has_social_links", "has_services_page",
+]
+SCORE_FIELDS = [
+    "score_design", "score_reviews", "score_videos",
+    "score_contact", "score_booking", "score_social",
+]
 AI_FIELDS = ["ai_summary"]
 GOOGLE_SHEET_ID = "1bXLjWYtwcSGPbXgKJO6KpVX33grrwjtNiuVeUzSUIs4"
 
@@ -176,6 +186,62 @@ BOOKING_KEYWORDS = [
 CURRENT_YEAR = time.localtime().tm_year
 OLD_COPYRIGHT_RE = re.compile(r"(?:©|copyright|&copy;)\s*(\d{4})", re.IGNORECASE)
 
+VIDEO_PATTERNS = [
+    re.compile(r"youtube\.com/embed", re.IGNORECASE),
+    re.compile(r"youtube\.com/watch", re.IGNORECASE),
+    re.compile(r"youtu\.be/", re.IGNORECASE),
+    re.compile(r"vimeo\.com/", re.IGNORECASE),
+    re.compile(r"wistia\.(com|net)/", re.IGNORECASE),
+    re.compile(r"vidyard\.com/", re.IGNORECASE),
+    re.compile(r"loom\.com/", re.IGNORECASE),
+    re.compile(r"<video[\s>]", re.IGNORECASE),
+]
+
+REVIEW_KEYWORDS = [
+    "testimonial", "review", "what our customers say", "what clients say",
+    "client feedback", "customer feedback", "customer stories",
+]
+REVIEW_SCHEMA_RE = re.compile(
+    r'"@type"\s*:\s*"(Review|AggregateRating)"', re.IGNORECASE
+)
+REVIEW_WIDGET_PATTERNS = [
+    re.compile(r"trustpilot\.com/", re.IGNORECASE),
+    re.compile(r"birdeye\.com/", re.IGNORECASE),
+    re.compile(r"podium\.com/", re.IGNORECASE),
+    re.compile(r"google\.com/maps/embed", re.IGNORECASE),
+    re.compile(r"elfsight\.com/", re.IGNORECASE),
+]
+
+CONTACT_FORM_KEYWORDS = [
+    "contact us", "contact form", "get in touch", "send us a message",
+    "request a callback", "reach out",
+]
+PHONE_RE = re.compile(r"\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}")
+
+CTA_KEYWORDS = [
+    "call now", "call us today", "get started", "request a quote",
+    "free quote", "free consultation", "free estimate", "contact us today",
+    "get in touch", "schedule now", "book now", "call today",
+]
+
+SOCIAL_PATTERNS = {
+    "facebook": re.compile(r"facebook\.com/(?!sharer)", re.IGNORECASE),
+    "instagram": re.compile(r"instagram\.com/", re.IGNORECASE),
+    "twitter": re.compile(r"(twitter\.com/|x\.com/)", re.IGNORECASE),
+    "linkedin": re.compile(r"linkedin\.com/", re.IGNORECASE),
+    "google_business": re.compile(r"(google\.com/maps/place|business\.google\.com)", re.IGNORECASE),
+    "youtube": re.compile(r"youtube\.com/(c/|channel/|@)", re.IGNORECASE),
+    "tiktok": re.compile(r"tiktok\.com/@", re.IGNORECASE),
+    "nextdoor": re.compile(r"nextdoor\.com/", re.IGNORECASE),
+}
+
+SERVICES_KEYWORDS = [
+    "our services", "services we offer", "what we do",
+    "ac repair", "ac installation", "hvac services", "heating and cooling",
+    "air conditioning repair", "furnace repair", "duct cleaning",
+    "maintenance plan", "emergency service", "hvac maintenance",
+]
+
 job_lock = threading.Lock()
 job_state = {
     "phase": "idle",  # idle | listing | listing_done | scraping | done | error
@@ -204,8 +270,43 @@ def page_url(slug, page_num, type_slug=""):
     return url
 
 
+def read_result_count(driver):
+    """Parse the '(972 found)' counter from the listing page heading."""
+    try:
+        text = driver.find_element(By.CSS_SELECTOR, "span.prod-counter").text
+        match = re.search(r"([\d,]+)\s*found", text)
+        return int(match.group(1).replace(",", "")) if match else None
+    except NoSuchElementException:
+        return None
+
+
 def random_sleep(lo, hi):
     time.sleep(random.uniform(lo, hi))
+
+
+REGION_WORDS = {
+    "usa", "global", "north america", "south america", "europe", "asia", "africa",
+    "canada", "uk", "australia", "middle east", "oceania", "worldwide",
+}
+
+
+def parse_card_tags(card):
+    """A listing card shows tags as [type, product area(s)..., region].
+    Returns (type_slug, [product_area_slugs]); the region tag is dropped.
+    Uses textContent: Selenium's .text is empty for cards that aren't visible."""
+    spans = [
+        (sp.get_attribute("textContent") or "").strip()
+        for sp in card.find_elements(By.CSS_SELECTOR, ".companies-links.text-uppercase span")
+    ]
+    spans = [t for t in spans if t]
+    if not spans:
+        return "", []
+    type_label, rest = spans[0], spans[1:]
+    if rest and (len(spans) >= 3 or rest[-1].lower() in REGION_WORDS):
+        rest = rest[:-1]  # last tag is the region (USA, Global, ...)
+    type_slug = TYPE_SLUG_BY_LABEL.get(type_label.lower()) or re.sub(r"[^a-z0-9]+", "-", type_label.lower()).strip("-")
+    areas = [re.sub(r"[^a-z0-9]+", "-", a.lower()).strip("-") for a in rest]
+    return type_slug, areas
 
 
 def extract_companies_from_driver(driver):
@@ -238,7 +339,8 @@ def extract_companies_from_driver(driver):
             if not url or url in seen_local:
                 continue
             seen_local.add(url)
-            results.append({"name": name.strip(), "url": url})
+            type_text, areas = parse_card_tags(card)
+            results.append({"name": name.strip(), "url": url, "type": type_text, "product_areas": areas})
         except Exception:
             continue
     return results
@@ -332,30 +434,90 @@ def enrich_with_serper(name):
     return details
 
 
+def audit_site(html):
+    """Scan HTML for videos, reviews, contact info, CTAs, social links, services."""
+    html_lower = html.lower()
+    findings = {}
+
+    # Videos
+    video_found = any(p.search(html) for p in VIDEO_PATTERNS)
+    findings["has_videos"] = "yes" if video_found else "no"
+
+    # Reviews / testimonials
+    has_review_keywords = any(kw in html_lower for kw in REVIEW_KEYWORDS)
+    has_review_schema = bool(REVIEW_SCHEMA_RE.search(html))
+    has_review_widget = any(p.search(html) for p in REVIEW_WIDGET_PATTERNS)
+    if has_review_keywords or has_review_schema or has_review_widget:
+        parts = []
+        if has_review_keywords:
+            parts.append("testimonial section")
+        if has_review_schema:
+            parts.append("schema markup")
+        if has_review_widget:
+            parts.append("review widget")
+        findings["has_reviews"] = "yes: " + ", ".join(parts)
+    else:
+        findings["has_reviews"] = "no"
+
+    # Contact info on the website
+    contact_parts = []
+    if PHONE_RE.search(html):
+        contact_parts.append("phone")
+    if EMAIL_RE.search(html):
+        contact_parts.append("email")
+    if re.search(r"\d+\s+[\w\s]+(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln)\b", html, re.IGNORECASE):
+        contact_parts.append("address")
+    if "<form" in html_lower and any(kw in html_lower for kw in CONTACT_FORM_KEYWORDS):
+        contact_parts.append("contact form")
+    findings["has_contact_info"] = ", ".join(contact_parts) if contact_parts else "none found"
+
+    # CTAs
+    cta_found = [kw for kw in CTA_KEYWORDS if kw in html_lower]
+    findings["has_cta"] = "yes" if cta_found else "no"
+
+    # Social media links
+    social_found = [name for name, pattern in SOCIAL_PATTERNS.items() if pattern.search(html)]
+    findings["has_social_links"] = ", ".join(social_found) if social_found else "none found"
+
+    # Services page
+    services_found = any(kw in html_lower for kw in SERVICES_KEYWORDS)
+    findings["has_services_page"] = "yes" if services_found else "no"
+
+    return findings
+
+
 def rate_site(url):
     """Quick heuristic design rating (1-5) based on speed, HTTPS, mobile
     viewport, old copyright year, Flash/frameset use, and booking links."""
-    try:
-        start = time.monotonic()
-        response = requests.get(
-            url,
-            timeout=12,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; SiteRater/1.0)"},
-            allow_redirects=True,
-        )
-        elapsed = time.monotonic() - start
-        response.raise_for_status()
-    except requests.exceptions.RequestException:
+    response = None
+    elapsed = 0.0
+    for attempt in range(2):
+        try:
+            start = time.monotonic()
+            response = requests.get(
+                url,
+                timeout=SITE_LOAD_TIMEOUT,
+                headers={"User-Agent": USER_AGENT},
+                allow_redirects=True,
+            )
+            elapsed = time.monotonic() - start
+            response.raise_for_status()
+            break
+        except requests.exceptions.RequestException:
+            response = None
+            if attempt < 2:
+                time.sleep(2)
+    if response is None:
         return "error", "could not load site", ""
 
     html_lower = response.text.lower()
     notes = []
     score = 5
 
-    if elapsed > 5:
+    if elapsed > 30:
         score -= 2
         notes.append(f"slow ({elapsed:.1f}s)")
-    elif elapsed > 2.5:
+    elif elapsed > 20:
         score -= 1
         notes.append(f"sluggish ({elapsed:.1f}s)")
     else:
@@ -396,15 +558,49 @@ def rate_site(url):
     return str(score), "; ".join(notes), response.text
 
 
-def summarize_site(name, html):
+OLD_HTML_TAG_RE = re.compile(r"<(font|center|marquee|blink)\b", re.IGNORECASE)
+OLD_JQUERY_RE = re.compile(r"jquery[-.\w/]*?[-/.](1|2)\.\d+(?:\.\d+)?", re.IGNORECASE)
+
+
+def outdated_signals(html, notes):
+    """Return (strong, weak) lists of reasons the site looks outdated."""
+    html_lower = html.lower()
+    strong, weak = [], []
+    if "no mobile viewport" in notes:
+        strong.append("no mobile layout")
+    if "framesets" in notes:
+        strong.append("uses framesets")
+    if "Flash" in notes:
+        strong.append("uses Flash")
+    if OLD_HTML_TAG_RE.search(html):
+        strong.append("old HTML tags (font/center/marquee)")
+    if html_lower.count("<table") >= 5 and html_lower.count("<div") < 10:
+        strong.append("table-based layout")
+    if "stale copyright" in notes:
+        weak.append(re.search(r"stale copyright \(\d+\)", notes).group(0))
+    if OLD_JQUERY_RE.search(html):
+        weak.append("old jQuery version")
+    if "no https" in notes:
+        weak.append("no https")
+    if "slow (" in notes:
+        weak.append("very slow to load")
+    return strong, weak
+
+
+def summarize_site(name, html, notes="", audit=None):
+    """Generate per-category scores and a one-line audit report."""
+    empty_scores = {f: "" for f in SCORE_FIELDS}
     if openai_client is None or not html:
-        return ""
+        return {**empty_scores, "ai_summary": ""}
+    strong, weak = outdated_signals(html, notes)
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style"]):
         tag.decompose()
     text = soup.get_text(" ", strip=True)[:4000]
     if not text:
-        return ""
+        return {**empty_scores, "ai_summary": ""}
+    signals = ", ".join(strong + weak) or "none"
+    audit_str = json.dumps(audit) if audit else "{}"
     try:
         response = openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -412,22 +608,52 @@ def summarize_site(name, html):
                 {
                     "role": "user",
                     "content": (
-                        f"In one or two short sentences, summarize what the HVAC company "
-                        f"'{name}' offers based on their website text below.\n\n{text}"
+                        f"You are auditing an HVAC company's website for a sales team. "
+                        f"Based on the page text and audit findings below, provide:\n"
+                        f"1. Individual scores (1-5) for each category\n"
+                        f"2. A one-line summary: what's good and what needs improvement\n\n"
+                        f"Categories:\n"
+                        f"- design: How modern and professional the website looks\n"
+                        f"- reviews: Whether the site shows customer reviews or testimonials\n"
+                        f"- videos: Whether the site has video content\n"
+                        f"- contact: How complete the contact information is (phone, email, address, form)\n"
+                        f"- booking: Whether there's a way to book or schedule service online\n"
+                        f"- social: Social media presence and links\n\n"
+                        f"Reply with ONLY compact JSON, no markdown:\n"
+                        f'{{"score_design": <1-5>, "score_reviews": <1-5>, "score_videos": <1-5>, '
+                        f'"score_contact": <1-5>, "score_booking": <1-5>, "score_social": <1-5>, '
+                        f'"audit_report": "<one sentence: Good: X. Improve: Y.>"}}\n\n'
+                        f"Company: {name}\n"
+                        f"Technical signals: {signals}\n"
+                        f"Audit findings: {audit_str}\n"
+                        f"Rater notes: {notes}\n\n"
+                        f"Page text:\n{text}"
                     ),
                 }
             ],
-            max_tokens=120,
+            max_tokens=250,
         )
-        return response.choices[0].message.content.strip()
+        content = response.choices[0].message.content.strip()
+        data = json.loads(content)
+        return {
+            "score_design": str(data.get("score_design", "")),
+            "score_reviews": str(data.get("score_reviews", "")),
+            "score_videos": str(data.get("score_videos", "")),
+            "score_contact": str(data.get("score_contact", "")),
+            "score_booking": str(data.get("score_booking", "")),
+            "score_social": str(data.get("score_social", "")),
+            "ai_summary": data.get("audit_report", ""),
+        }
     except Exception as exc:
-        return f"summary error: {exc}"
+        return {**empty_scores, "ai_summary": f"summary error: {exc}"}
 
 
 def push_contact_to_ghl(company, product_area_slug="", type_slug=""):
     tags = [GHL_NEW_LEAD_TAG]
     if product_area_slug:
         tags.append(product_area_slug)
+    else:
+        tags.extend(company.get("product_areas") or [])
     if type_slug:
         tags.append(type_slug)
     if company.get("email"):
@@ -482,57 +708,142 @@ def push_contact_to_ghl(company, product_area_slug="", type_slug=""):
     return result
 
 
-def append_companies_to_csv(companies):
-    if os.path.isfile(CSV_FILE) and os.path.getsize(CSV_FILE) > 0:
-        with open(CSV_FILE, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            existing_header = reader.fieldnames or []
-            existing_rows = list(reader)
-    else:
-        existing_header = []
-        existing_rows = []
 
-    fieldnames = list(existing_header)
-    for col in CSV_BASE_FIELDS + SERPER_FIELDS + RATING_FIELDS + AI_FIELDS:
-        if col not in fieldnames:
-            fieldnames.append(col)
-
-    seen_urls = {r.get("url") for r in existing_rows}
-    new_rows = [
-        {field: c.get(field, "") for field in fieldnames}
-        for c in companies
-        if c.get("url") not in seen_urls
-    ]
-
-    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
-        writer.writeheader()
-        writer.writerows(existing_rows)
-        writer.writerows(new_rows)
-
-    return fieldnames, new_rows
+SHEET_TAB = "new changes"
+SHEET_FIELDS = CSV_BASE_FIELDS + SERPER_FIELDS + RATING_FIELDS + AUDIT_FIELDS + SCORE_FIELDS + AI_FIELDS + ["product_area", "type"]
+SHEET_UPDATE_FIELDS = SERPER_FIELDS + ["website", "email", "website_rating", "rating_notes"] + AUDIT_FIELDS + SCORE_FIELDS + ["ai_summary"]
 
 
-def append_companies_to_sheet(label, fieldnames, companies):
-    worksheet = get_worksheet(label, fieldnames, sheet_id=GOOGLE_SHEET_ID)
+def slugify(text):
+    """'Air Conditioning' -> 'air-conditioning'"""
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
 
-    existing_values = worksheet.get_all_values()
-    if existing_values:
-        header = existing_values[0]
-        url_col = header.index("url") if "url" in header else None
-        seen_urls = (
-            {row[url_col] for row in existing_values[1:] if url_col is not None and len(row) > url_col}
-            if url_col is not None
-            else set()
+
+def _name_key(name):
+    return re.sub(r"\s+", " ", (name or "").strip().lower())
+
+
+def append_companies_to_sheet(companies):
+    """Write every company to the one 'All product areas' tab.
+
+    New business name -> appended as a new row.
+    Same business name already in the tab -> website_rating, rating_notes and
+    ai_summary are updated in place (and any new product areas are merged in).
+    Returns (added, updated).
+    """
+    worksheet = get_worksheet(SHEET_TAB, SHEET_FIELDS, sheet_id=GOOGLE_SHEET_ID)
+    values = worksheet.get_all_values()
+
+    # The tab may have been created without a header row, or without newer columns.
+    if values and "url" not in values[0]:
+        worksheet.insert_row(SHEET_FIELDS, index=1)
+        values.insert(0, list(SHEET_FIELDS))
+    header = list(values[0]) if values else list(SHEET_FIELDS)
+    missing = [f for f in SHEET_FIELDS if f not in header]
+    if missing:
+        header += missing
+        worksheet.update(values=[header], range_name="A1")
+
+    col = {name: i for i, name in enumerate(header)}
+    row_by_name = {}
+    for r, row in enumerate(values[1:], start=2):
+        key = _name_key(row[col["name"]] if len(row) > col["name"] else "")
+        if key:
+            row_by_name.setdefault(key, (r, row))
+
+    new_rows, cell_updates, updated = [], [], 0
+    bold_ranges = []
+    seen_new = set()
+    for c in companies:
+        key = _name_key(c.get("name"))
+        if key in row_by_name:
+            r, row = row_by_name[key]
+            updated += 1
+            # bold = cells redone on an existing row (rating..summary, product area, type)
+            bold_ranges.append(rowcol_to_a1(r, col["website_rating"] + 1) + ":" + rowcol_to_a1(r, col["ai_summary"] + 1))
+            bold_ranges.append(rowcol_to_a1(r, col["product_area"] + 1))
+            if c.get("type"):
+                bold_ranges.append(rowcol_to_a1(r, col["type"] + 1))
+            for field in SHEET_UPDATE_FIELDS:
+                cell_updates.append({
+                    "range": rowcol_to_a1(r, col[field] + 1),
+                    "values": [[c.get(field, "")]],
+                })
+            old_areas = row[col["product_area"]] if len(row) > col["product_area"] else ""
+            merged = [a.strip() for a in old_areas.split(",") if a.strip()]
+            for a in (c.get("product_area") or "").split(","):
+                if a.strip() and a.strip() not in merged:
+                    merged.append(a.strip())
+            cell_updates.append({
+                "range": rowcol_to_a1(r, col["product_area"] + 1),
+                "values": [[", ".join(merged)]],
+            })
+            if c.get("type"):
+                cell_updates.append({
+                    "range": rowcol_to_a1(r, col["type"] + 1),
+                    "values": [[c["type"]]],
+                })
+        elif key not in seen_new:
+            seen_new.add(key)
+            new_rows.append([c.get(field, "") for field in header])
+
+    if cell_updates:
+        worksheet.batch_update(cell_updates)
+        worksheet.batch_format(
+            [{"range": rng, "format": {"textFormat": {"bold": True}}} for rng in bold_ranges]
         )
-    else:
-        seen_urls = set()
+    if new_rows:
+        worksheet.append_rows(new_rows, table_range="A1")
+    return len(new_rows), updated
 
-    new_for_sheet = [c for c in companies if c.get("url") not in seen_urls]
-    rows = [[c.get(field, "") for field in fieldnames] for c in new_for_sheet]
-    if rows:
-        worksheet.append_rows(rows, table_range="A1")
-    return len(rows)
+
+def _empty_audit():
+    """Return a dict with all audit/score fields set to empty strings."""
+    return {f: "" for f in AUDIT_FIELDS + SCORE_FIELDS + ["ai_summary"]}
+
+
+def rate_company(company):
+    """Return a dict of rating, audit and score fields for one company."""
+    if company.get("permanently_closed") == "yes":
+        return {"website_rating": "closed", "rating_notes": "business permanently closed", **_empty_audit()}
+    website = (company.get("website") or "").strip()
+    if not website:
+        website_serper = (company.get("website_serper") or "").strip()
+        if website_serper not in ("", "not found", "not listed", "error"):
+            website = website_serper
+    if not website:
+        return {"website_rating": "no website", "rating_notes": "no website to rate", **_empty_audit()}
+    if not website.startswith(("http://", "https://")):
+        website = "https://" + website
+    score, notes, html = rate_site(website)
+    audit = audit_site(html) if html else {f: "" for f in AUDIT_FIELDS}
+    summary_data = summarize_site(company["name"], html, notes, audit)
+    return {"website_rating": score, "rating_notes": notes, **audit, **summary_data}
+
+
+def load_existing_serper_details():
+    """Serper results already saved in the sheet tab, keyed by business name.
+
+    Rows whose Serper lookup failed ('error') or is empty are left out so they
+    get looked up again; 'not found' / 'not listed' count as real results."""
+    worksheet = get_worksheet(SHEET_TAB, SHEET_FIELDS, sheet_id=GOOGLE_SHEET_ID)
+    values = worksheet.get_all_values()
+    if not values or "name" not in values[0]:
+        return {}
+    header = values[0]
+    if not all(f in header for f in SERPER_FIELDS):
+        return {}
+    idx = {f: header.index(f) for f in ["name"] + SERPER_FIELDS}
+    existing = {}
+    for row in values[1:]:
+        row = row + [""] * (len(header) - len(row))
+        details = {f: row[idx[f]] for f in SERPER_FIELDS}
+        if all(v in ("", "error") for v in details.values()):
+            continue
+        if details["website_serper"] == "error":
+            continue
+        existing.setdefault(_name_key(row[idx["name"]]), details)
+    return existing
 
 
 def run_job(slug, label, type_slug=""):
@@ -550,12 +861,24 @@ def run_job(slug, label, type_slug=""):
         options = uc.ChromeOptions()
         options.add_argument(f"--user-agent={USER_AGENT}")
         options.add_argument("--window-size=1366,900")
-        driver = uc.Chrome(options=options)
+        driver = uc.Chrome(options=options, version_main=159)
 
         collected = {}
+        areas_by_url = {}
+        type_by_url = {}
         page_num = 1
         driver.get(page_url(slug, page_num, type_slug))
         random_sleep(1.5, 2.5)
+
+        total_found = read_result_count(driver)
+        if total_found is not None:
+            set_state(
+                message=(
+                    f"{total_found} results found for '{label}' (United States). "
+                    f"Scraping {'all of them' if LISTING_LIMIT is None else f'the first {min(LISTING_LIMIT, total_found)}'}..."
+                )
+            )
+            time.sleep(1.5)
 
         while True:
             try:
@@ -570,8 +893,10 @@ def run_job(slug, label, type_slug=""):
             for item in found:
                 if item["url"] not in collected:
                     collected[item["url"]] = item["name"]
+                    areas_by_url[item["url"]] = item.get("product_areas", [])
+                    type_by_url[item["url"]] = item.get("type", "")
                     new += 1
-                if len(collected) >= LISTING_LIMIT:
+                if LISTING_LIMIT is not None and len(collected) >= LISTING_LIMIT:
                     break
 
             with job_lock:
@@ -583,13 +908,16 @@ def run_job(slug, label, type_slug=""):
                         "address": "",
                         "website": "",
                         "email": "",
+                        "product_areas": areas_by_url.get(u, []),
+                        "product_area": slug if slug else ", ".join(areas_by_url.get(u, [])),
+                        "type": type_slug or type_by_url.get(u, ""),
                         "status": "pending",
                     }
                     for u, n in collected.items()
                 ]
                 job_state["message"] = f"Found {len(collected)} companies so far (page {page_num})..."
 
-            if len(collected) >= LISTING_LIMIT:
+            if LISTING_LIMIT is not None and len(collected) >= LISTING_LIMIT:
                 break
 
             if not found or new == 0:
@@ -604,18 +932,33 @@ def run_job(slug, label, type_slug=""):
             total = len(job_state["companies"])
             job_state["phase"] = "listing_done"
             job_state["message"] = (
-                f"Found {total} companies in '{label}' (United States). "
+                f"{total_found if total_found is not None else 'Unknown'} results on the site; "
+                f"scraping {total} companies in '{label}' (United States). "
                 "Now we are starting to scrape phone numbers and websites..."
             )
 
         time.sleep(0.8)  # give the UI a moment to show the "found" message
 
-        set_state(phase="scraping")
-
+        # Process each company through the full pipeline and save to the
+        # sheet immediately so progress is never lost to a restart.
         with job_lock:
-            companies_snapshot = list(job_state["companies"])
+            total_companies = len(job_state["companies"])
+        total_added = total_updated = reused = 0
+        sheet_errors = []
 
-        for i, company in enumerate(companies_snapshot):
+        try:
+            existing_serper = load_existing_serper_details()
+        except Exception:
+            existing_serper = {}
+
+        set_state(phase="scraping")
+        for i in range(total_companies):
+            with job_lock:
+                company = dict(job_state["companies"][i])
+
+            # 1. scrape profile details
+            with job_lock:
+                job_state["message"] = f"[{i+1}/{total_companies}] Scraping {company['name']}..."
             try:
                 driver.get(company["url"])
                 random_sleep(0.5, 1)
@@ -624,117 +967,87 @@ def run_job(slug, label, type_slug=""):
             except Exception:
                 update_company(i, status="error")
 
+            # 2. Serper enrichment
             with job_lock:
-                job_state["message"] = f"Scraping details... {i + 1}/{len(companies_snapshot)}"
+                company = dict(job_state["companies"][i])
+                job_state["message"] = f"[{i+1}/{total_companies}] Serper lookup: {company['name']}..."
+            saved = existing_serper.get(_name_key(company["name"]))
+            if saved:
+                update_company(i, **saved)
+                reused += 1
+            else:
+                update_company(i, **enrich_with_serper(company["name"]))
+                time.sleep(SERPER_REQUEST_DELAY)
+
+            # 3. website audit + AI summary
+            with job_lock:
+                company = dict(job_state["companies"][i])
+                job_state["message"] = f"[{i+1}/{total_companies}] Auditing {company['name']}..."
+            audit = rate_company(company)
+            update_company(i, **audit)
+
+            # 4. save this company to the sheet immediately
+            with job_lock:
+                company_row = dict(job_state["companies"][i])
+                job_state["message"] = f"[{i+1}/{total_companies}] Saving {company_row['name']} to sheet..."
+            try:
+                added, updated = append_companies_to_sheet([company_row])
+                total_added += added
+                total_updated += updated
+            except Exception as exc:
+                sheet_errors.append(f"{company_row.get('name', '?')}: {exc}")
 
         driver.quit()
         driver = None
 
-        set_state(phase="enriching", message="Looking up businesses on Serper...")
-
         with job_lock:
-            enrich_snapshot = list(job_state["companies"])
+            companies_snapshot = list(job_state["companies"])
+        sheet_message = (
+            f"Google Sheet '{SHEET_TAB}': added {total_added} new row(s), "
+            f"updated {total_updated} existing row(s)."
+        )
+        if sheet_errors:
+            sheet_message += " Sheet save failed for " + "; ".join(sheet_errors)
 
-        for i, company in enumerate(enrich_snapshot):
-            details = enrich_with_serper(company["name"])
-            update_company(i, **details)
+        # GHL push disabled for now (uncomment this block to re-enable).
+        # ghl_pushed, ghl_failed = 0, 0
+        # if GHL_PIT and GHL_LOCATION_ID:
+        #     ghl_skipped = 0
+        #     batch_calls = 0
+        #     batch_start = time.monotonic()
+        #     set_state(phase="pushing_ghl", message="Adding contacts to GoHighLevel...")
+        #     for i, company in enumerate(final_snapshot):
+        #         if not (company.get("phone") or company.get("email") or company.get("phone_serper")):
+        #             ghl_skipped += 1
+        #         else:
+        #             if batch_calls >= GHL_BATCH_SIZE:
+        #                 elapsed = time.monotonic() - batch_start
+        #                 if elapsed < GHL_BATCH_WINDOW_SECONDS:
+        #                     time.sleep(GHL_BATCH_WINDOW_SECONDS - elapsed)
+        #                 batch_calls = 0
+        #                 batch_start = time.monotonic()
+        #             try:
+        #                 result = push_contact_to_ghl(company, slug, type_slug)
+        #                 if result.get("_is_new"):
+        #                     ghl_pushed += 1
+        #                 else:
+        #                     ghl_skipped += 1
+        #             except requests.exceptions.RequestException:
+        #                 ghl_failed += 1
+        #             batch_calls += 1
+        #         with job_lock:
+        #             job_state["message"] = (
+        #                 f"Adding contacts to GoHighLevel... {i + 1}/{len(final_snapshot)}"
+        #             )
+        #     ghl_message = f" Pushed {ghl_pushed} contact(s) to GoHighLevel (tag: {GHL_NEW_LEAD_TAG})."
+        #     if ghl_failed:
+        #         ghl_message += f" {ghl_failed} failed."
+        #     if ghl_skipped:
+        #         ghl_message += f" {ghl_skipped} skipped (no phone/email, or already existed)."
+        # else:
+        #     ghl_message = " Skipped GoHighLevel push (GHL_PIT/GHL_LOCATION_ID not set)."
 
-            with job_lock:
-                job_state["message"] = f"Looking up businesses on Serper... {i + 1}/{len(enrich_snapshot)}"
-
-            time.sleep(SERPER_REQUEST_DELAY)
-
-        set_state(phase="rating", message="Rating website designs...")
-
-        with job_lock:
-            rating_snapshot = list(job_state["companies"])
-
-        for i, company in enumerate(rating_snapshot):
-            if company.get("permanently_closed") == "yes":
-                update_company(
-                    i,
-                    website_rating="closed",
-                    rating_notes="business permanently closed",
-                    ai_summary="",
-                )
-                with job_lock:
-                    job_state["message"] = f"Rating websites... {i + 1}/{len(rating_snapshot)}"
-                continue
-
-            website = (company.get("website") or "").strip()
-            if not website:
-                website_serper = (company.get("website_serper") or "").strip()
-                if website_serper not in ("", "not found", "not listed", "error"):
-                    website = website_serper
-
-            if website:
-                if not website.startswith(("http://", "https://")):
-                    website = "https://" + website
-                score, notes, html = rate_site(website)
-                summary = summarize_site(company["name"], html)
-                update_company(i, website_rating=score, rating_notes=notes, ai_summary=summary)
-            else:
-                update_company(
-                    i,
-                    website_rating="no website",
-                    rating_notes="no website to rate",
-                    ai_summary="",
-                )
-
-            with job_lock:
-                job_state["message"] = f"Rating websites... {i + 1}/{len(rating_snapshot)}"
-
-        set_state(phase="saving", message="Saving to companies.csv and Google Sheet...")
-
-        with job_lock:
-            final_snapshot = list(job_state["companies"])
-
-        fieldnames, _new_rows = append_companies_to_csv(final_snapshot)
-
-        sheet_message = "Saved to companies.csv."
-        try:
-            sheet_rows = [{field: c.get(field, "") for field in fieldnames} for c in final_snapshot]
-            added = append_companies_to_sheet(label, fieldnames, sheet_rows)
-            sheet_message += f" Appended {added} row(s) to Google Sheet tab '{label}'."
-        except Exception as exc:
-            sheet_message += f" Google Sheet append failed: {exc}"
-
-        ghl_pushed, ghl_failed = 0, 0
-        if GHL_PIT and GHL_LOCATION_ID:
-            ghl_skipped = 0
-            batch_calls = 0
-            batch_start = time.monotonic()
-            set_state(phase="pushing_ghl", message="Adding contacts to GoHighLevel...")
-            for i, company in enumerate(final_snapshot):
-                if not (company.get("phone") or company.get("email") or company.get("phone_serper")):
-                    ghl_skipped += 1
-                else:
-                    if batch_calls >= GHL_BATCH_SIZE:
-                        elapsed = time.monotonic() - batch_start
-                        if elapsed < GHL_BATCH_WINDOW_SECONDS:
-                            time.sleep(GHL_BATCH_WINDOW_SECONDS - elapsed)
-                        batch_calls = 0
-                        batch_start = time.monotonic()
-                    try:
-                        result = push_contact_to_ghl(company, slug, type_slug)
-                        if result.get("_is_new"):
-                            ghl_pushed += 1
-                        else:
-                            ghl_skipped += 1
-                    except requests.exceptions.RequestException:
-                        ghl_failed += 1
-                    batch_calls += 1
-                with job_lock:
-                    job_state["message"] = (
-                        f"Adding contacts to GoHighLevel... {i + 1}/{len(final_snapshot)}"
-                    )
-            ghl_message = f" Pushed {ghl_pushed} contact(s) to GoHighLevel (tag: {GHL_NEW_LEAD_TAG})."
-            if ghl_failed:
-                ghl_message += f" {ghl_failed} failed."
-            if ghl_skipped:
-                ghl_message += f" {ghl_skipped} skipped (no phone/email, or already existed)."
-        else:
-            ghl_message = " Skipped GoHighLevel push (GHL_PIT/GHL_LOCATION_ID not set)."
+        ghl_message = " GoHighLevel push is disabled."
 
         set_state(
             phase="done",
@@ -760,8 +1073,9 @@ def index():
 def start_scrape():
     data = request.get_json(force=True)
     slug = data.get("industry")
-    label = INDUSTRY_LABELS.get(slug)
-    if not slug or not label:
+    slug = slug or ""
+    label = INDUSTRY_LABELS.get(slug) if slug else "All product areas"
+    if not label:
         return jsonify({"error": "invalid industry"}), 400
 
     type_slug = data.get("type") or ""
