@@ -31,6 +31,7 @@ import os
 import platform
 import random
 import re
+import resource
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,7 +61,7 @@ app = Flask(__name__)
 
 openai_client = OpenAI() if os.environ.get("OPENAI_API_KEY") else None
 
-PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", "5"))
+PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", "1"))
 
 # (slug, label) pairs - slug is the exact `product_area` value HVACinformed.com expects
 INDUSTRIES = [
@@ -144,7 +145,7 @@ NON_EMAIL_EXT_RE = re.compile(r"\.(png|jpg|jpeg|gif|svg|webp|css|js|ico)$", re.I
 
 SITE_LOAD_TIMEOUT = (10, 20)  # (connect, read) seconds — 30s max per site
 BATCH_SIZE = 10  # companies fully processed (scrape, Serper, rate, save) before the next batch
-LISTING_LIMIT = 10  # None = no limit; set a number to stop listing after that many companies
+LISTING_LIMIT = 5  # None = no limit; set a number to stop listing after that many companies
 
 GHL_BATCH_SIZE = 10  # upsert at most this many contacts per GHL_BATCH_WINDOW_SECONDS
 GHL_BATCH_WINDOW_SECONDS = 60
@@ -892,6 +893,15 @@ def run_job(slug, label, type_slug=""):
             options.add_argument("--no-sandbox")
             options.add_argument("--disable-dev-shm-usage")
             options.add_argument("--disable-gpu")
+            options.add_argument("--disable-extensions")
+            options.add_argument("--disable-background-networking")
+            options.add_argument("--disable-default-apps")
+            options.add_argument("--disable-sync")
+            options.add_argument("--disable-translate")
+            options.add_argument("--metrics-recording-only")
+            options.add_argument("--mute-audio")
+            options.add_argument("--no-first-run")
+            options.add_argument("--disable-software-rasterizer")
         driver = uc.Chrome(options=options)
 
         collected = {}
@@ -992,7 +1002,8 @@ def run_job(slug, label, type_slug=""):
 
         driver.quit()
         driver = None
-        logging.info("Chrome done — scraped %d profiles", total_companies)
+        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+        logging.info("Chrome done — scraped %d profiles, peak memory %.0f MB", total_companies, mem_mb)
 
         # Phase 2: Enrich and audit in parallel (up to PARALLEL_WORKERS at a time).
         try:
@@ -1023,7 +1034,8 @@ def run_job(slug, label, type_slug=""):
                 added, updated = append_companies_to_sheet([company_row])
 
             elapsed = time.monotonic() - t0
-            logging.info("Enriched %s in %.1fs", company_row["name"], elapsed)
+            mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+            logging.info("Enriched %s in %.1fs (mem %.0f MB)", company_row["name"], elapsed, mem_mb)
             return added, updated
 
         set_state(message=f"Enriching {total_companies} companies ({PARALLEL_WORKERS} at a time)...")
@@ -1099,6 +1111,8 @@ def run_job(slug, label, type_slug=""):
         )
 
     except Exception as exc:
+        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+        logging.error("Job failed (mem %.0f MB): %s", mem_mb, exc, exc_info=True)
         set_state(phase="error", error=str(exc), message=f"Failed: {exc}")
     finally:
         if driver is not None:
