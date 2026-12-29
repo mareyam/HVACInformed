@@ -9,6 +9,7 @@ Target spreadsheet: set GOOGLE_SHEET_ID to the spreadsheet ID (the long
 id in its URL: https://docs.google.com/spreadsheets/d/<THIS>/edit).
 """
 
+import json
 import os
 
 import gspread
@@ -28,7 +29,12 @@ SHEET_ID = os.environ.get(
 
 
 def get_client():
-    creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+    json_str = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if json_str:
+        info = json.loads(json_str)
+        creds = Credentials.from_service_account_info(info, scopes=SCOPES)
+    else:
+        creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
     return gspread.authorize(creds)
 
 

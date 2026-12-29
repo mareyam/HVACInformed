@@ -26,11 +26,14 @@ Then open http://127.0.0.1:5050
 """
 
 import json
+import logging
 import os
+import platform
 import random
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 import undetected_chromedriver as uc
@@ -46,11 +49,18 @@ from selenium.webdriver.support.ui import WebDriverWait
 from gspread.utils import rowcol_to_a1
 from sheets import get_worksheet
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
 load_dotenv()
+
+IS_RAILWAY = bool(os.environ.get("RAILWAY_ENVIRONMENT"))
+IS_LINUX = platform.system() == "Linux"
 
 app = Flask(__name__)
 
 openai_client = OpenAI() if os.environ.get("OPENAI_API_KEY") else None
+
+PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", "5"))
 
 # (slug, label) pairs - slug is the exact `product_area` value HVACinformed.com expects
 INDUSTRIES = [
@@ -151,10 +161,10 @@ SCORE_FIELDS = [
     "score_contact", "score_booking", "score_social",
 ]
 AI_FIELDS = ["ai_summary"]
-GOOGLE_SHEET_ID = "1bXLjWYtwcSGPbXgKJO6KpVX33grrwjtNiuVeUzSUIs4"
+GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "1bXLjWYtwcSGPbXgKJO6KpVX33grrwjtNiuVeUzSUIs4")
 
 SERPER_URL = "https://google.serper.dev/maps"
-SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "7435c36555bf73cf70ea218162fa1386cddebea7")
+SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
 SERPER_REQUEST_DELAY = 60.0 / 50  # 50 requests per minute
 
 OPENAI_MODEL = "gpt-4o-mini"  # cheapest general chat model
@@ -241,6 +251,10 @@ SERVICES_KEYWORDS = [
     "air conditioning repair", "furnace repair", "duct cleaning",
     "maintenance plan", "emergency service", "hvac maintenance",
 ]
+
+sheet_lock = threading.Lock()
+serper_lock = threading.Lock()
+_last_serper_time = 0.0
 
 job_lock = threading.Lock()
 job_state = {
@@ -397,6 +411,16 @@ def lookup_business_on_serper(name):
     raise last_error
 
 
+def _serper_throttle():
+    global _last_serper_time
+    with serper_lock:
+        now = time.monotonic()
+        wait = SERPER_REQUEST_DELAY - (now - _last_serper_time)
+        if wait > 0:
+            time.sleep(wait)
+        _last_serper_time = time.monotonic()
+
+
 def enrich_with_serper(name):
     details = {
         "website_serper": "",
@@ -404,6 +428,7 @@ def enrich_with_serper(name):
         "opening_hours": "",
         "permanently_closed": "",
     }
+    _serper_throttle()
     try:
         result = lookup_business_on_serper(name)
     except requests.exceptions.RequestException:
@@ -604,6 +629,7 @@ def summarize_site(name, html, notes="", audit=None):
     try:
         response = openai_client.chat.completions.create(
             model=OPENAI_MODEL,
+            timeout=30,
             messages=[
                 {
                     "role": "user",
@@ -861,7 +887,12 @@ def run_job(slug, label, type_slug=""):
         options = uc.ChromeOptions()
         options.add_argument(f"--user-agent={USER_AGENT}")
         options.add_argument("--window-size=1366,900")
-        driver = uc.Chrome(options=options, version_main=159)
+        if IS_LINUX:
+            options.add_argument("--headless=new")
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--disable-gpu")
+        driver = uc.Chrome(options=options)
 
         collected = {}
         areas_by_url = {}
@@ -939,66 +970,76 @@ def run_job(slug, label, type_slug=""):
 
         time.sleep(0.8)  # give the UI a moment to show the "found" message
 
-        # Process each company through the full pipeline and save to the
-        # sheet immediately so progress is never lost to a restart.
+        # Phase 1: Scrape all profile details with Chrome (sequential).
         with job_lock:
             total_companies = len(job_state["companies"])
-        total_added = total_updated = reused = 0
+        total_added = total_updated = 0
         sheet_errors = []
-
-        try:
-            existing_serper = load_existing_serper_details()
-        except Exception:
-            existing_serper = {}
 
         set_state(phase="scraping")
         for i in range(total_companies):
             with job_lock:
                 company = dict(job_state["companies"][i])
-
-            # 1. scrape profile details
-            with job_lock:
                 job_state["message"] = f"[{i+1}/{total_companies}] Scraping {company['name']}..."
             try:
                 driver.get(company["url"])
                 random_sleep(0.5, 1)
                 details = extract_details_from_html(driver.page_source)
                 update_company(i, status="done", **details)
-            except Exception:
-                update_company(i, status="error")
-
-            # 2. Serper enrichment
-            with job_lock:
-                company = dict(job_state["companies"][i])
-                job_state["message"] = f"[{i+1}/{total_companies}] Serper lookup: {company['name']}..."
-            saved = existing_serper.get(_name_key(company["name"]))
-            if saved:
-                update_company(i, **saved)
-                reused += 1
-            else:
-                update_company(i, **enrich_with_serper(company["name"]))
-                time.sleep(SERPER_REQUEST_DELAY)
-
-            # 3. website audit + AI summary
-            with job_lock:
-                company = dict(job_state["companies"][i])
-                job_state["message"] = f"[{i+1}/{total_companies}] Auditing {company['name']}..."
-            audit = rate_company(company)
-            update_company(i, **audit)
-
-            # 4. save this company to the sheet immediately
-            with job_lock:
-                company_row = dict(job_state["companies"][i])
-                job_state["message"] = f"[{i+1}/{total_companies}] Saving {company_row['name']} to sheet..."
-            try:
-                added, updated = append_companies_to_sheet([company_row])
-                total_added += added
-                total_updated += updated
             except Exception as exc:
-                sheet_errors.append(f"{company_row.get('name', '?')}: {exc}")
+                logging.warning("Chrome scrape failed for %s: %s", company["name"], exc)
+                update_company(i, status="error")
 
         driver.quit()
         driver = None
+        logging.info("Chrome done — scraped %d profiles", total_companies)
+
+        # Phase 2: Enrich and audit in parallel (up to PARALLEL_WORKERS at a time).
+        try:
+            existing_serper = load_existing_serper_details()
+        except Exception:
+            existing_serper = {}
+
+        def _enrich_one(i):
+            t0 = time.monotonic()
+            with job_lock:
+                company = dict(job_state["companies"][i])
+                job_state["message"] = f"[{i+1}/{total_companies}] Enriching {company['name']}..."
+
+            saved = existing_serper.get(_name_key(company["name"]))
+            if saved:
+                update_company(i, **saved)
+            else:
+                update_company(i, **enrich_with_serper(company["name"]))
+
+            with job_lock:
+                company = dict(job_state["companies"][i])
+            audit = rate_company(company)
+            update_company(i, **audit)
+
+            with job_lock:
+                company_row = dict(job_state["companies"][i])
+            with sheet_lock:
+                added, updated = append_companies_to_sheet([company_row])
+
+            elapsed = time.monotonic() - t0
+            logging.info("Enriched %s in %.1fs", company_row["name"], elapsed)
+            return added, updated
+
+        set_state(message=f"Enriching {total_companies} companies ({PARALLEL_WORKERS} at a time)...")
+        with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
+            futures = {pool.submit(_enrich_one, i): i for i in range(total_companies)}
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    added, updated = future.result()
+                    total_added += added
+                    total_updated += updated
+                except Exception as exc:
+                    with job_lock:
+                        name = job_state["companies"][idx].get("name", "?")
+                    logging.error("Enrich failed for %s: %s", name, exc)
+                    sheet_errors.append(f"{name}: {exc}")
 
         with job_lock:
             companies_snapshot = list(job_state["companies"])
@@ -1098,4 +1139,6 @@ def status():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5050)
+    port = int(os.environ.get("PORT", 5050))
+    debug = not IS_RAILWAY
+    app.run(debug=debug, port=port)

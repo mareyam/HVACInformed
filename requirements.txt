@@ -7,3 +7,5 @@ undetected-chromedriver
 selenium
 python-dotenv
 openai
+gunicorn
+setuptools
