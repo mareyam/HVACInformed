@@ -1078,38 +1078,66 @@ def run_job(slug, label, type_slug=""):
                     total_added += added
                     total_updated += updated
 
-        # Chrome-scrape only truly new companies.
+        # Chrome-scrape new companies in batches of 15, saving each batch to sheets.
+        SCRAPE_BATCH = 15
+        scraped_indices = []
         if new_indices and not _halt_requested:
-            set_state(message=f"Scraping {new_count} new companies (skipped {skipped_count} already known)...")
-            for idx, i in enumerate(new_indices):
+            total_batches = (new_count + SCRAPE_BATCH - 1) // SCRAPE_BATCH
+            for batch_num in range(total_batches):
                 if _halt_requested:
                     break
-                with job_lock:
-                    company = dict(job_state["companies"][i])
-                    job_state["message"] = f"[{idx+1}/{new_count}] Scraping {company['name']}..."
-                try:
-                    driver.get(company["url"])
-                    random_sleep(0.5, 1)
-                    details = extract_details_from_html(driver.page_source)
-                    update_company(i, status="done", **details)
-                except Exception as exc:
-                    logging.warning("Chrome scrape failed for %s: %s", company["name"], exc)
-                    update_company(i, status="error")
+                batch_start = batch_num * SCRAPE_BATCH
+                batch_end = min(batch_start + SCRAPE_BATCH, new_count)
+                batch = new_indices[batch_start:batch_end]
+                set_state(message=f"Batch {batch_num+1}/{total_batches}: scraping companies {batch_start+1}-{batch_end} of {new_count} new...")
+
+                for idx, i in enumerate(batch):
+                    if _halt_requested:
+                        break
+                    with job_lock:
+                        company = dict(job_state["companies"][i])
+                        job_state["message"] = f"[{batch_start+idx+1}/{new_count}] Scraping {company['name']}..."
+                    try:
+                        driver.get(company["url"])
+                        random_sleep(0.5, 1)
+                        details = extract_details_from_html(driver.page_source)
+                        update_company(i, status="done", **details)
+                        scraped_indices.append(i)
+                    except Exception as exc:
+                        logging.warning("Chrome scrape failed for %s: %s", company["name"], exc)
+                        update_company(i, status="error")
+                        scraped_indices.append(i)
+
+                # Save this batch to Google Sheets immediately.
+                set_state(message=f"Batch {batch_num+1}/{total_batches}: saving to Google Sheets...")
+                for i in batch:
+                    if _halt_requested:
+                        break
+                    with job_lock:
+                        company_row = dict(job_state["companies"][i])
+                    with sheet_lock:
+                        added, updated = append_companies_to_sheet([company_row])
+                        total_added += added
+                        total_updated += updated
+
+                logging.info("Batch %d/%d done — scraped and saved %d companies", batch_num+1, total_batches, len(batch))
 
         driver.quit()
         driver = None
         mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-        logging.info("Chrome done — scraped %d new profiles, peak memory %.0f MB", new_count, mem_mb)
+        logging.info("Chrome done — scraped %d new profiles, peak memory %.0f MB", len(scraped_indices), mem_mb)
 
         if _halt_requested:
-            set_state(phase="done", message=f"Halted. Copied {skipped_count} existing, scraped partially.")
+            set_state(phase="done", message=f"Halted. Copied {skipped_count} existing, scraped {len(scraped_indices)} partially.")
             return
 
-        # Phase 2: Enrich only truly new companies.
+        # Phase 2: Serper enrichment on ALL scraped companies (after all scraping is done).
         try:
             existing_serper = load_existing_serper_details()
         except Exception:
             existing_serper = {}
+
+        enrich_indices = scraped_indices
 
         def _enrich_one(i):
             if _halt_requested:
@@ -1140,9 +1168,9 @@ def run_job(slug, label, type_slug=""):
             logging.info("Enriched %s in %.1fs (mem %.0f MB)", company_row["name"], elapsed, mem_mb)
             return added, updated
 
-        set_state(message=f"Enriching {new_count} new companies ({PARALLEL_WORKERS} at a time)... Skipped {skipped_count} already known.")
+        set_state(message=f"Enriching {len(enrich_indices)} scraped companies ({PARALLEL_WORKERS} at a time)... Skipped {skipped_count} already known.")
         with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
-            futures = {pool.submit(_enrich_one, i): i for i in new_indices}
+            futures = {pool.submit(_enrich_one, i): i for i in enrich_indices}
             for future in as_completed(futures):
                 idx = futures[future]
                 try:
