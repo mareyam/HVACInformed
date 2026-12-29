@@ -1,11 +1,12 @@
 FROM python:3.11-slim
 
-# Install Chrome and system dependencies
+# Install Chrome via apt repo (more reliable than .deb)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget curl gnupg unzip \
-    && curl -sSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb \
-    && apt-get install -y /tmp/chrome.deb || apt-get install -fy \
-    && rm /tmp/chrome.deb \
+    wget gnupg unzip \
+    && wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor > /usr/share/keyrings/google-chrome.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends google-chrome-stable \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
