@@ -145,7 +145,7 @@ NON_EMAIL_EXT_RE = re.compile(r"\.(png|jpg|jpeg|gif|svg|webp|css|js|ico)$", re.I
 
 SITE_LOAD_TIMEOUT = (10, 20)  # (connect, read) seconds — 30s max per site
 BATCH_SIZE = 10  # companies fully processed (scrape, Serper, rate, save) before the next batch
-LISTING_LIMIT = 5  # None = no limit; set a number to stop listing after that many companies
+LISTING_LIMIT = 10  # None = no limit; set a number to stop listing after that many companies
 
 GHL_BATCH_SIZE = 10  # upsert at most this many contacts per GHL_BATCH_WINDOW_SECONDS
 GHL_BATCH_WINDOW_SECONDS = 60
@@ -1002,7 +1002,7 @@ def run_job(slug, label, type_slug=""):
 
         driver.quit()
         driver = None
-        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
         logging.info("Chrome done — scraped %d profiles, peak memory %.0f MB", total_companies, mem_mb)
 
         # Phase 2: Enrich and audit in parallel (up to PARALLEL_WORKERS at a time).
@@ -1034,7 +1034,7 @@ def run_job(slug, label, type_slug=""):
                 added, updated = append_companies_to_sheet([company_row])
 
             elapsed = time.monotonic() - t0
-            mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+            mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
             logging.info("Enriched %s in %.1fs (mem %.0f MB)", company_row["name"], elapsed, mem_mb)
             return added, updated
 
@@ -1111,7 +1111,7 @@ def run_job(slug, label, type_slug=""):
         )
 
     except Exception as exc:
-        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
         logging.error("Job failed (mem %.0f MB): %s", mem_mb, exc, exc_info=True)
         set_state(phase="error", error=str(exc), message=f"Failed: {exc}")
     finally:
