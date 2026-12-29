@@ -123,6 +123,7 @@
     {% endfor %}
   </select>
   <button id="startBtn">Find Companies</button>
+  <button id="haltBtn" style="background:#ef4444;border-color:#ef4444;display:none;">Halt</button>
   <span class="country-badge">Country: United States of America</span>
 </div>
 
@@ -160,6 +161,7 @@
 const industrySelect = document.getElementById('industry');
 const typeSelect = document.getElementById('type');
 const startBtn = document.getElementById('startBtn');
+const haltBtn = document.getElementById('haltBtn');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const resultsTable = document.getElementById('resultsTable');
@@ -213,6 +215,7 @@ function poll() {
 
     if (state.phase === 'done' || state.phase === 'error') {
       startBtn.disabled = false;
+      haltBtn.style.display = 'none';
       clearInterval(pollTimer);
     }
   });
@@ -222,6 +225,7 @@ startBtn.addEventListener('click', () => {
   const industry = industrySelect.value;
   const type = typeSelect.value;
   startBtn.disabled = true;
+  haltBtn.style.display = 'inline-block';
   fetch('/api/scrape', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -230,10 +234,22 @@ startBtn.addEventListener('click', () => {
     if (data.error) {
       alert(data.error);
       startBtn.disabled = false;
+      haltBtn.style.display = 'none';
       return;
     }
     pollTimer = setInterval(poll, 1000);
     poll();
+  });
+});
+
+haltBtn.addEventListener('click', () => {
+  haltBtn.disabled = true;
+  haltBtn.textContent = 'Halting...';
+  fetch('/api/halt', {method: 'POST'}).then(r => r.json()).then(data => {
+    if (data.status !== 'halting') {
+      haltBtn.disabled = false;
+      haltBtn.textContent = 'Halt';
+    }
   });
 });
 </script>
