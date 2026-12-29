@@ -213,6 +213,11 @@ function poll() {
     statusText.textContent = state.message || '';
     renderCompanies(state.companies || []);
 
+    if (state.phase === 'scraping') {
+      haltBtn.style.display = 'inline-block';
+      haltBtn.disabled = false;
+      haltBtn.textContent = 'Halt';
+    }
     if (state.phase === 'done' || state.phase === 'error') {
       startBtn.disabled = false;
       haltBtn.style.display = 'none';
@@ -225,7 +230,6 @@ startBtn.addEventListener('click', () => {
   const industry = industrySelect.value;
   const type = typeSelect.value;
   startBtn.disabled = true;
-  haltBtn.style.display = 'inline-block';
   fetch('/api/scrape', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},

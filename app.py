@@ -1035,12 +1035,10 @@ def run_job(slug, label, type_slug=""):
             logging.warning("Could not load cross-sheet data: %s", exc)
             all_existing = {}
 
-        # Separate companies into already-known vs truly-new.
+        # Separate companies into already-known vs truly-new (no halt check here).
         skip_indices = []
         new_indices = []
         for i in range(total_companies):
-            if _halt_requested:
-                break
             with job_lock:
                 company = dict(job_state["companies"][i])
             key = _name_key(company["name"])
@@ -1066,11 +1064,9 @@ def run_job(slug, label, type_slug=""):
         logging.info("Cross-sheet check: %d already exist, %d are new", skipped_count, new_count)
 
         # Save already-known companies to "new changes" immediately.
-        if skip_indices and not _halt_requested:
+        if skip_indices:
             set_state(message=f"Copying {skipped_count} existing companies to sheet...")
             for i in skip_indices:
-                if _halt_requested:
-                    break
                 with job_lock:
                     company_row = dict(job_state["companies"][i])
                 with sheet_lock:
@@ -1280,7 +1276,7 @@ def start_scrape():
 def halt_job():
     global _halt_requested
     with job_lock:
-        if job_state["phase"] in ("listing", "listing_done", "scraping"):
+        if job_state["phase"] in ("scraping",):
             _halt_requested = True
             job_state["message"] = "Halt requested — stopping after the current company..."
             return jsonify({"status": "halting"})
