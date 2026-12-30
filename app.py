@@ -195,7 +195,7 @@ BOOKING_KEYWORDS = [
     "housecallpro.com", "servicetitan.com", "bookingkoala.com",
 ]
 CURRENT_YEAR = time.localtime().tm_year
-OLD_COPYRIGHT_RE = re.compile(r"(?:©|copyright|&copy;)\s*(\d{4})", re.IGNORECASE)
+OLD_COPYRIGHT_RE = re.compile(r"(?:©|copyright|&copy;)\s*(?:\d{4}\s*[-–]\s*)?(\d{4})", re.IGNORECASE)
 
 VIDEO_PATTERNS = [
     re.compile(r"youtube\.com/embed", re.IGNORECASE),
@@ -424,42 +424,85 @@ def _serper_throttle():
         _last_serper_time = time.monotonic()
 
 
-def enrich_with_serper(name):
-    details = {
-        "website_serper": "",
-        "phone_serper": "",
-        "opening_hours": "",
-        "permanently_closed": "",
-    }
-    _serper_throttle()
-    try:
-        result = lookup_business_on_serper(name)
-    except requests.exceptions.RequestException:
-        details.update(
-            website_serper="error",
-            phone_serper="error",
-            opening_hours="error",
-            permanently_closed="error",
-        )
-        return details
+GENERIC_WORDS = {
+    "heating", "cooling", "air", "conditioning", "ac", "hvac", "heat", "pump",
+    "pumps", "plumbing", "service", "services", "refrigeration", "and", "the",
+    "of", "inc", "llc", "corp", "co", "company", "ltd",
+}
+TOLL_FREE_PREFIXES = {"800", "833", "844", "855", "866", "877", "888"}
+US_STATES = dict(zip(
+    """alabama alaska arizona arkansas california colorado connecticut delaware florida georgia
+    hawaii idaho illinois indiana iowa kansas kentucky louisiana maine maryland massachusetts
+    michigan minnesota mississippi missouri montana nebraska nevada new_hampshire new_jersey
+    new_mexico new_york north_carolina north_dakota ohio oklahoma oregon pennsylvania
+    rhode_island south_carolina south_dakota tennessee texas utah vermont virginia washington
+    west_virginia wisconsin wyoming""".replace("_", "~").split(),
+    """AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ
+    NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY""".split(),
+))
 
-    places = result.get("places", [])
-    if not places:
-        details.update(
-            website_serper="not found",
-            phone_serper="not found",
-            opening_hours="not found",
-            permanently_closed="not found",
-        )
-    else:
-        place = places[0]
-        details["website_serper"] = place.get("website") or "not listed"
-        details["phone_serper"] = place.get("phoneNumber") or "not listed"
-        details["opening_hours"] = (
-            json.dumps(place.get("openingHours")) if place.get("openingHours") else "not listed"
-        )
-        details["permanently_closed"] = "yes" if place.get("permanentlyClosed") else "no"
-    return details
+
+def _phone_key(value):
+    return re.sub(r"\D", "", value or "")[-10:]
+
+
+def _city_state(address):
+    parts = [p.strip() for p in (address or "").split(",")]
+    for i, part in enumerate(parts):
+        if i and part.lower().replace(" ", "~") in US_STATES:
+            return parts[i - 1], part
+    return "", ""
+
+
+def _same_name(name, title):
+    words = re.sub(r"[^a-z0-9 ]", "", name.lower()).split()
+    distinctive = [w for w in words if w not in GENERIC_WORDS] or words
+    squashed = re.sub(r"[^a-z0-9]", "", (title or "").lower())
+    return all(w in squashed for w in distinctive)
+
+
+def _pick_place(company, places):
+    phone = _phone_key(company.get("phone"))
+    for place in places:
+        if len(phone) == 10 and _phone_key(place.get("phoneNumber")) == phone:
+            return place
+    _, state = _city_state(company.get("address"))
+    code = US_STATES.get(state.lower().replace(" ", "~"), "")
+    for place in places:
+        if not _same_name(company["name"], place.get("title")):
+            continue
+        address = place.get("address") or ""
+        in_state = code and (re.search(rf"\b{code}\b", address) or state.lower() in address.lower())
+        if in_state or _phone_key(company.get("phone"))[:3] in TOLL_FREE_PREFIXES:
+            return place
+    return None
+
+
+def enrich_with_serper(company):
+    """Look up a company on Serper, verifying by phone or name+state."""
+    not_found = {f: "not found" for f in SERPER_FIELDS}
+    error_result = {f: "error" for f in SERPER_FIELDS}
+
+    city, state = _city_state(company.get("address"))
+    queries = [" ".join(x for x in (company["name"], city, state) if x), company["name"]]
+
+    for query in dict.fromkeys(queries):
+        _serper_throttle()
+        try:
+            result = lookup_business_on_serper(query)
+        except requests.exceptions.RequestException:
+            return error_result
+
+        place = _pick_place(company, result.get("places", []))
+        if place:
+            hours = place.get("openingHours")
+            return {
+                "website_serper": place.get("website") or "not listed",
+                "phone_serper": place.get("phoneNumber") or "not listed",
+                "opening_hours": json.dumps(hours) if hours else "not listed",
+                "permanently_closed": "yes" if place.get("permanentlyClosed") else "no",
+            }
+    return not_found
 
 
 def audit_site(html):
@@ -694,7 +737,7 @@ def load_website(url):
         _fallback_uses += 1
         html = driver.page_source
         if html and len(html) > 200:
-            return html, elapsed, url, None
+            return html, elapsed, driver.current_url, None
     except Exception as exc:
         last_exc = exc
         logging.debug("load_website Chrome fallback failed for %s: %s", url, exc)
@@ -708,7 +751,8 @@ def rate_site(url):
     viewport, old copyright year, Flash/frameset use, and booking links."""
     html, elapsed, final_url, error_type = load_website(url)
     if not html:
-        return "NOT AUDITED", f"{error_type}: could not load site", "", error_type
+        err = error_type or "UNKNOWN"
+        return "NOT AUDITED", f"{err}: could not load site", "", error_type
 
     html_lower = html.lower()
     notes = []
@@ -1017,10 +1061,10 @@ def rate_company(company):
         website = "https://" + website
     score, notes, html_or_empty, error_type = rate_site(website)
     new_retries = prev_retries + 1
-    if error_type:
+    if error_type or not html_or_empty:
         return {
             "website_rating": "NOT AUDITED", "rating_notes": notes,
-            "website_audit_status": "NOT AUDITED", "website_audit_error": error_type,
+            "website_audit_status": "NOT AUDITED", "website_audit_error": error_type or "UNKNOWN",
             "website_last_attempt": now_str, "website_retry_count": str(new_retries),
             **_empty_audit(),
         }
@@ -1331,7 +1375,7 @@ def run_job(slug, label, type_slug=""):
             if saved:
                 update_company(i, **saved)
             else:
-                update_company(i, **enrich_with_serper(company["name"]))
+                update_company(i, **enrich_with_serper(company))
 
             with job_lock:
                 company = dict(job_state["companies"][i])
