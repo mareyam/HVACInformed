@@ -144,6 +144,7 @@ EMAIL_RE = re.compile(
 NON_EMAIL_EXT_RE = re.compile(r"\.(png|jpg|jpeg|gif|svg|webp|css|js|ico)$", re.IGNORECASE)
 
 SITE_LOAD_TIMEOUT = (10, 20)  # (connect, read) seconds — 30s max per site
+SITE_RETRY_TIMEOUT = (15, 30)  # longer timeout for retry attempts
 BATCH_SIZE = 10  # companies fully processed (scrape, Serper, rate, save) before the next batch
 LISTING_LIMIT = None  # None = no limit; set a number to stop listing after that many companies
 
@@ -158,6 +159,7 @@ AUDIT_FIELDS = [
     "website_address", "contact_form_url", "has_cta",
     "social_links", "has_services_page",
 ]
+TRACKING_FIELDS = ["website_audit_status", "website_audit_error", "website_last_attempt", "website_retry_count"]
 SCORE_FIELDS = []
 AI_FIELDS = ["ai_summary"]
 GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "1bXLjWYtwcSGPbXgKJO6KpVX33grrwjtNiuVeUzSUIs4")
@@ -535,31 +537,180 @@ def audit_site(html):
     return findings
 
 
+def normalize_url(url):
+    """Strip UTM params and ensure a scheme."""
+    if not url:
+        return url
+    from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    clean_params = {k: v for k, v in params.items() if not k.startswith("utm_")}
+    clean_query = urlencode(clean_params, doselist=True) if clean_params else ""
+    return urlunparse(parsed._replace(query=clean_query))
+
+
+def _url_variations(url):
+    """Return alternate URL forms to try: http↔https, with/without www."""
+    from urllib.parse import urlparse, urlunparse
+    parsed = urlparse(url)
+    variations = []
+    if parsed.scheme == "https":
+        variations.append(urlunparse(parsed._replace(scheme="http")))
+    else:
+        variations.append(urlunparse(parsed._replace(scheme="https")))
+    host = parsed.hostname or ""
+    if host.startswith("www."):
+        variations.append(urlunparse(parsed._replace(netloc=parsed.netloc.replace("www.", "", 1))))
+    elif not host.startswith("www."):
+        variations.append(urlunparse(parsed._replace(netloc="www." + parsed.netloc)))
+    return variations
+
+
+def _classify_error(exc):
+    """Classify a request exception into an error type."""
+    exc_str = str(exc).lower()
+    exc_type = type(exc).__name__.lower()
+    if "timeout" in exc_str or "timed out" in exc_str:
+        return "TIMEOUT"
+    if "name or service not known" in exc_str or "nodename nor servname" in exc_str or "getaddrinfo" in exc_str:
+        return "DNS_ERROR"
+    if "ssl" in exc_type or "ssl" in exc_str or "certificate" in exc_str:
+        return "SSL_ERROR"
+    if "connectionrefused" in exc_type or "connection refused" in exc_str:
+        return "UNREACHABLE"
+    if "connectionreset" in exc_type or "connection reset" in exc_str:
+        return "UNREACHABLE"
+    if hasattr(exc, "response") and exc.response is not None:
+        code = exc.response.status_code
+        if code in (401, 403, 429):
+            return "BLOCKED"
+        return "HTTP_ERROR"
+    return "OTHER_ERROR"
+
+
+_fallback_driver = None
+_fallback_uses = 0
+
+
+def _get_fallback_driver():
+    """Get or create a headless Chrome for website fallback loading."""
+    global _fallback_driver, _fallback_uses
+    if _fallback_driver is not None and _fallback_uses >= 50:
+        try:
+            _fallback_driver.quit()
+        except Exception:
+            pass
+        _fallback_driver = None
+        _fallback_uses = 0
+    if _fallback_driver is None:
+        options = uc.ChromeOptions()
+        options.add_argument(f"--user-agent={USER_AGENT}")
+        options.add_argument("--headless=new")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--disable-extensions")
+        options.add_argument("--disable-background-networking")
+        options.add_argument("--disable-default-apps")
+        options.add_argument("--disable-sync")
+        options.add_argument("--disable-translate")
+        options.add_argument("--mute-audio")
+        options.add_argument("--no-first-run")
+        options.add_argument("--disable-software-rasterizer")
+        if not IS_LINUX:
+            options.add_argument("--window-size=1366,900")
+        _fallback_driver = uc.Chrome(options=options)
+        _fallback_uses = 0
+    return _fallback_driver
+
+
+def _quit_fallback_driver():
+    global _fallback_driver, _fallback_uses
+    if _fallback_driver is not None:
+        try:
+            _fallback_driver.quit()
+        except Exception:
+            pass
+        _fallback_driver = None
+        _fallback_uses = 0
+
+
+def load_website(url):
+    """Load a website with retries, URL variations, and Chrome fallback.
+
+    Returns (html, elapsed, final_url, error_type).
+    html is the page source or empty string on failure.
+    error_type is None on success, or a classification string on failure.
+    """
+    global _fallback_uses
+    url = normalize_url(url)
+    last_exc = None
+
+    # Attempt 1: requests with normal timeout
+    try:
+        start = time.monotonic()
+        resp = requests.get(url, timeout=SITE_LOAD_TIMEOUT, headers={"User-Agent": USER_AGENT}, allow_redirects=True)
+        elapsed = time.monotonic() - start
+        resp.raise_for_status()
+        return resp.text, elapsed, resp.url, None
+    except requests.exceptions.RequestException as exc:
+        last_exc = exc
+        logging.debug("load_website attempt 1 failed for %s: %s", url, exc)
+
+    time.sleep(2)
+
+    # Attempt 2: requests with longer timeout
+    try:
+        start = time.monotonic()
+        resp = requests.get(url, timeout=SITE_RETRY_TIMEOUT, headers={"User-Agent": USER_AGENT}, allow_redirects=True)
+        elapsed = time.monotonic() - start
+        resp.raise_for_status()
+        return resp.text, elapsed, resp.url, None
+    except requests.exceptions.RequestException as exc:
+        last_exc = exc
+        logging.debug("load_website attempt 2 failed for %s: %s", url, exc)
+
+    # Attempt 3: try URL variations
+    for variation in _url_variations(url):
+        try:
+            start = time.monotonic()
+            resp = requests.get(variation, timeout=SITE_RETRY_TIMEOUT, headers={"User-Agent": USER_AGENT}, allow_redirects=True)
+            elapsed = time.monotonic() - start
+            resp.raise_for_status()
+            return resp.text, elapsed, resp.url, None
+        except requests.exceptions.RequestException as exc:
+            last_exc = exc
+            logging.debug("load_website variation %s failed: %s", variation, exc)
+
+    # Attempt 4: headless Chrome fallback
+    try:
+        driver = _get_fallback_driver()
+        driver.set_page_load_timeout(25)
+        start = time.monotonic()
+        driver.get(url)
+        elapsed = time.monotonic() - start
+        _fallback_uses += 1
+        html = driver.page_source
+        if html and len(html) > 200:
+            return html, elapsed, url, None
+    except Exception as exc:
+        last_exc = exc
+        logging.debug("load_website Chrome fallback failed for %s: %s", url, exc)
+
+    error_type = _classify_error(last_exc) if last_exc else "OTHER_ERROR"
+    return "", 0.0, url, error_type
+
+
 def rate_site(url):
     """Quick heuristic design rating (1-5) based on speed, HTTPS, mobile
     viewport, old copyright year, Flash/frameset use, and booking links."""
-    response = None
-    elapsed = 0.0
-    for attempt in range(2):
-        try:
-            start = time.monotonic()
-            response = requests.get(
-                url,
-                timeout=SITE_LOAD_TIMEOUT,
-                headers={"User-Agent": USER_AGENT},
-                allow_redirects=True,
-            )
-            elapsed = time.monotonic() - start
-            response.raise_for_status()
-            break
-        except requests.exceptions.RequestException:
-            response = None
-            if attempt < 2:
-                time.sleep(2)
-    if response is None:
-        return "error", "could not load site", ""
+    html, elapsed, final_url, error_type = load_website(url)
+    if not html:
+        return "NOT AUDITED", f"{error_type}: could not load site", "", error_type
 
-    html_lower = response.text.lower()
+    html_lower = html.lower()
     notes = []
     score = 5
 
@@ -572,7 +723,7 @@ def rate_site(url):
     else:
         notes.append(f"fast ({elapsed:.1f}s)")
 
-    if not response.url.startswith("https://"):
+    if not final_url.startswith("https://"):
         score -= 1
         notes.append("no https")
 
@@ -586,7 +737,7 @@ def rate_site(url):
         score -= 2
         notes.append("uses framesets (very outdated)")
 
-    match = OLD_COPYRIGHT_RE.search(response.text)
+    match = OLD_COPYRIGHT_RE.search(html)
     if match:
         year = int(match.group(1))
         if CURRENT_YEAR - year >= 5:
@@ -604,7 +755,7 @@ def rate_site(url):
         notes.append("no booking link found")
 
     score = max(1, min(5, score))
-    return str(score), "; ".join(notes), response.text
+    return str(score), "; ".join(notes), html, None
 
 
 OLD_HTML_TAG_RE = re.compile(r"<(font|center|marquee|blink)\b", re.IGNORECASE)
@@ -744,8 +895,8 @@ def push_contact_to_ghl(company, product_area_slug="", type_slug=""):
 
 
 SHEET_TAB = "new changes"
-SHEET_FIELDS = CSV_BASE_FIELDS + SERPER_FIELDS + RATING_FIELDS + AUDIT_FIELDS + SCORE_FIELDS + AI_FIELDS + ["product_area", "type"]
-SHEET_UPDATE_FIELDS = SERPER_FIELDS + ["website", "email", "website_rating", "rating_notes"] + AUDIT_FIELDS + ["ai_summary"]
+SHEET_FIELDS = CSV_BASE_FIELDS + SERPER_FIELDS + RATING_FIELDS + AUDIT_FIELDS + SCORE_FIELDS + AI_FIELDS + TRACKING_FIELDS + ["product_area", "type"]
+SHEET_UPDATE_FIELDS = SERPER_FIELDS + ["website", "email", "website_rating", "rating_notes"] + AUDIT_FIELDS + ["ai_summary"] + TRACKING_FIELDS
 
 
 def slugify(text):
@@ -838,22 +989,49 @@ def _empty_audit():
 
 
 def rate_company(company):
-    """Return a dict of rating, audit and score fields for one company."""
+    """Return a dict of rating, audit, tracking and score fields for one company."""
+    from datetime import datetime, timezone
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    prev_retries = int(company.get("website_retry_count") or "0")
+
     if company.get("permanently_closed") == "yes":
-        return {"website_rating": "closed", "rating_notes": "business permanently closed", **_empty_audit()}
+        return {
+            "website_rating": "closed", "rating_notes": "business permanently closed",
+            "website_audit_status": "closed", "website_audit_error": "",
+            "website_last_attempt": now_str, "website_retry_count": str(prev_retries),
+            **_empty_audit(),
+        }
     website = (company.get("website") or "").strip()
     if not website:
         website_serper = (company.get("website_serper") or "").strip()
         if website_serper not in ("", "not found", "not listed", "error"):
             website = website_serper
     if not website:
-        return {"website_rating": "no website", "rating_notes": "no website to rate", **_empty_audit()}
+        return {
+            "website_rating": "no website", "rating_notes": "no website to rate",
+            "website_audit_status": "no website", "website_audit_error": "",
+            "website_last_attempt": now_str, "website_retry_count": str(prev_retries),
+            **_empty_audit(),
+        }
     if not website.startswith(("http://", "https://")):
         website = "https://" + website
-    score, notes, html = rate_site(website)
-    audit = audit_site(html) if html else {f: "" for f in AUDIT_FIELDS}
-    summary_data = summarize_site(company["name"], html, notes, audit)
-    return {"website_rating": score, "rating_notes": notes, **audit, **summary_data}
+    score, notes, html_or_empty, error_type = rate_site(website)
+    new_retries = prev_retries + 1
+    if error_type:
+        return {
+            "website_rating": "NOT AUDITED", "rating_notes": notes,
+            "website_audit_status": "NOT AUDITED", "website_audit_error": error_type,
+            "website_last_attempt": now_str, "website_retry_count": str(new_retries),
+            **_empty_audit(),
+        }
+    audit = audit_site(html_or_empty)
+    summary_data = summarize_site(company["name"], html_or_empty, notes, audit)
+    return {
+        "website_rating": score, "rating_notes": notes,
+        "website_audit_status": "audited", "website_audit_error": "",
+        "website_last_attempt": now_str, "website_retry_count": str(new_retries),
+        **audit, **summary_data,
+    }
 
 
 def load_existing_serper_details():
@@ -1249,6 +1427,7 @@ def run_job(slug, label, type_slug=""):
     finally:
         if driver is not None:
             driver.quit()
+        _quit_fallback_driver()
 
 
 @app.route("/")
