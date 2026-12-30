@@ -154,13 +154,11 @@ CSV_BASE_FIELDS = ["name", "url", "phone", "address", "website", "email"]
 SERPER_FIELDS = ["website_serper", "phone_serper", "opening_hours", "permanently_closed"]
 RATING_FIELDS = ["website_rating", "rating_notes"]
 AUDIT_FIELDS = [
-    "has_videos", "has_reviews", "has_contact_info", "has_cta",
-    "has_social_links", "has_services_page",
+    "has_videos", "has_reviews", "website_phone", "website_email",
+    "website_address", "contact_form_url", "has_cta",
+    "social_links", "has_services_page",
 ]
-SCORE_FIELDS = [
-    "score_design", "score_reviews", "score_videos",
-    "score_contact", "score_booking", "score_social",
-]
+SCORE_FIELDS = []
 AI_FIELDS = ["ai_summary"]
 GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "1bXLjWYtwcSGPbXgKJO6KpVX33grrwjtNiuVeUzSUIs4")
 
@@ -465,6 +463,7 @@ def enrich_with_serper(name):
 def audit_site(html):
     """Scan HTML for videos, reviews, contact info, CTAs, social links, services."""
     html_lower = html.lower()
+    soup = BeautifulSoup(html, "html.parser")
     findings = {}
 
     # Videos
@@ -487,25 +486,47 @@ def audit_site(html):
     else:
         findings["has_reviews"] = "no"
 
-    # Contact info on the website
-    contact_parts = []
-    if PHONE_RE.search(html):
-        contact_parts.append("phone")
-    if EMAIL_RE.search(html):
-        contact_parts.append("email")
-    if re.search(r"\d+\s+[\w\s]+(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln)\b", html, re.IGNORECASE):
-        contact_parts.append("address")
+    # Website phone numbers
+    phones = list(set(PHONE_RE.findall(html)))
+    findings["website_phone"] = ", ".join(phones[:3]) if phones else ""
+
+    # Website emails
+    raw_emails = list(set(EMAIL_RE.findall(html)))
+    emails = [e for e in raw_emails if not NON_EMAIL_EXT_RE.search(e)]
+    findings["website_email"] = ", ".join(emails[:3]) if emails else ""
+
+    # Website address
+    addr_match = re.search(
+        r"\d+\s+[\w\s]+(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|circle|cir|place|pl)\b[^<]{0,60}",
+        html, re.IGNORECASE,
+    )
+    findings["website_address"] = addr_match.group(0).strip() if addr_match else ""
+
+    # Contact form URL
+    contact_form_url = ""
     if "<form" in html_lower and any(kw in html_lower for kw in CONTACT_FORM_KEYWORDS):
-        contact_parts.append("contact form")
-    findings["has_contact_info"] = ", ".join(contact_parts) if contact_parts else "none found"
+        for form_tag in soup.find_all("form"):
+            action = (form_tag.get("action") or "").strip()
+            if action and action != "#":
+                contact_form_url = action
+                break
+        if not contact_form_url:
+            contact_form_url = "yes (embedded form)"
+    findings["contact_form_url"] = contact_form_url
 
     # CTAs
     cta_found = [kw for kw in CTA_KEYWORDS if kw in html_lower]
     findings["has_cta"] = "yes" if cta_found else "no"
 
-    # Social media links
-    social_found = [name for name, pattern in SOCIAL_PATTERNS.items() if pattern.search(html)]
-    findings["has_social_links"] = ", ".join(social_found) if social_found else "none found"
+    # Social media links — extract actual URLs
+    social_urls = []
+    for a_tag in soup.find_all("a", href=True):
+        href = a_tag["href"]
+        for name, pattern in SOCIAL_PATTERNS.items():
+            if pattern.search(href):
+                social_urls.append(href.strip())
+                break
+    findings["social_links"] = ", ".join(list(dict.fromkeys(social_urls))[:6]) if social_urls else ""
 
     # Services page
     services_found = any(kw in html_lower for kw in SERVICES_KEYWORDS)
@@ -616,17 +637,16 @@ def outdated_signals(html, notes):
 
 
 def summarize_site(name, html, notes="", audit=None):
-    """Generate per-category scores and a one-line audit report."""
-    empty_scores = {f: "" for f in SCORE_FIELDS}
+    """Generate a one-line plain text audit summary."""
     if openai_client is None or not html:
-        return {**empty_scores, "ai_summary": ""}
+        return {"ai_summary": ""}
     strong, weak = outdated_signals(html, notes)
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style"]):
         tag.decompose()
     text = soup.get_text(" ", strip=True)[:4000]
     if not text:
-        return {**empty_scores, "ai_summary": ""}
+        return {"ai_summary": ""}
     signals = ", ".join(strong + weak) or "none"
     audit_str = json.dumps(audit) if audit else "{}"
     try:
@@ -638,20 +658,10 @@ def summarize_site(name, html, notes="", audit=None):
                     "role": "user",
                     "content": (
                         f"You are auditing an HVAC company's website for a sales team. "
-                        f"Based on the page text and audit findings below, provide:\n"
-                        f"1. Individual scores (1-5) for each category\n"
-                        f"2. A one-line summary: what's good and what needs improvement\n\n"
-                        f"Categories:\n"
-                        f"- design: How modern and professional the website looks\n"
-                        f"- reviews: Whether the site shows customer reviews or testimonials\n"
-                        f"- videos: Whether the site has video content\n"
-                        f"- contact: How complete the contact information is (phone, email, address, form)\n"
-                        f"- booking: Whether there's a way to book or schedule service online\n"
-                        f"- social: Social media presence and links\n\n"
-                        f"Reply with ONLY compact JSON, no markdown:\n"
-                        f'{{"score_design": <1-5>, "score_reviews": <1-5>, "score_videos": <1-5>, '
-                        f'"score_contact": <1-5>, "score_booking": <1-5>, "score_social": <1-5>, '
-                        f'"audit_report": "<one sentence: Good: X. Improve: Y.>"}}\n\n'
+                        f"Based on the page text and audit findings below, write ONE sentence: "
+                        f"what the website does well and what needs improvement.\n\n"
+                        f"Reply with ONLY the sentence, no JSON, no markdown, no formatting.\n"
+                        f"Example: Good: Modern design with strong reviews. Improve: No online booking or social links.\n\n"
                         f"Company: {name}\n"
                         f"Technical signals: {signals}\n"
                         f"Audit findings: {audit_str}\n"
@@ -660,21 +670,16 @@ def summarize_site(name, html, notes="", audit=None):
                     ),
                 }
             ],
-            max_tokens=250,
+            max_tokens=150,
         )
-        content = response.choices[0].message.content.strip()
-        data = json.loads(content)
-        return {
-            "score_design": str(data.get("score_design", "")),
-            "score_reviews": str(data.get("score_reviews", "")),
-            "score_videos": str(data.get("score_videos", "")),
-            "score_contact": str(data.get("score_contact", "")),
-            "score_booking": str(data.get("score_booking", "")),
-            "score_social": str(data.get("score_social", "")),
-            "ai_summary": data.get("audit_report", ""),
-        }
+        raw = response.choices[0].message.content.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw)
+        raw = raw.strip('"').strip("'").strip()
+        return {"ai_summary": raw}
     except Exception as exc:
-        return {**empty_scores, "ai_summary": f"summary error: {exc}"}
+        return {"ai_summary": f"summary error: {exc}"}
 
 
 def push_contact_to_ghl(company, product_area_slug="", type_slug=""):
@@ -740,7 +745,7 @@ def push_contact_to_ghl(company, product_area_slug="", type_slug=""):
 
 SHEET_TAB = "new changes"
 SHEET_FIELDS = CSV_BASE_FIELDS + SERPER_FIELDS + RATING_FIELDS + AUDIT_FIELDS + SCORE_FIELDS + AI_FIELDS + ["product_area", "type"]
-SHEET_UPDATE_FIELDS = SERPER_FIELDS + ["website", "email", "website_rating", "rating_notes"] + AUDIT_FIELDS + SCORE_FIELDS + ["ai_summary"]
+SHEET_UPDATE_FIELDS = SERPER_FIELDS + ["website", "email", "website_rating", "rating_notes"] + AUDIT_FIELDS + ["ai_summary"]
 
 
 def slugify(text):
@@ -789,7 +794,8 @@ def append_companies_to_sheet(companies):
             r, row = row_by_name[key]
             updated += 1
             # bold = cells redone on an existing row (rating..summary, product area, type)
-            bold_ranges.append(rowcol_to_a1(r, col["website_rating"] + 1) + ":" + rowcol_to_a1(r, col["ai_summary"] + 1))
+            if "website_rating" in col and "ai_summary" in col:
+                bold_ranges.append(rowcol_to_a1(r, col["website_rating"] + 1) + ":" + rowcol_to_a1(r, col["ai_summary"] + 1))
             bold_ranges.append(rowcol_to_a1(r, col["product_area"] + 1))
             if c.get("type"):
                 bold_ranges.append(rowcol_to_a1(r, col["type"] + 1))
